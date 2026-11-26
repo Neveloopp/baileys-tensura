@@ -478,13 +478,21 @@ export const generateWAMessageContent = async (
 		//TODO: use built-in interface and get disappearing mode info etc.
 		//TODO: cache / use store!?
 		if (options.getProfilePicUrl) {
-			const pfpUrl = await options.getProfilePicUrl(message.groupInvite.jid, 'preview')
-			if (pfpUrl) {
-				const resp = await fetch(pfpUrl, { method: 'GET', dispatcher: options?.options?.dispatcher })
-				if (resp.ok) {
-					const buf = Buffer.from(await resp.arrayBuffer())
-					m.groupInviteMessage.jpegThumbnail = buf
+			try {
+				const pfpUrl = await options.getProfilePicUrl(message.groupInvite.jid, 'preview')
+				if (pfpUrl) {
+					const resp = await fetch(pfpUrl, {
+						method: 'GET',
+						dispatcher: options?.options?.dispatcher,
+						signal: AbortSignal.timeout(10_000)
+					})
+					if (resp.ok) {
+						const buf = Buffer.from(await resp.arrayBuffer())
+						m.groupInviteMessage.jpegThumbnail = buf
+					}
 				}
+			} catch (error) {
+				options.logger?.debug({ err: error }, 'failed to attach group invite thumbnail')
 			}
 		}
 	} else if (hasNonNullishProperty(message, 'pin')) {

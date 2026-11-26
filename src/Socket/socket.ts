@@ -7,6 +7,7 @@ import {
 	DEF_CALLBACK_PREFIX,
 	DEF_TAG_PREFIX,
 	INITIAL_PREKEY_COUNT,
+	MAX_KEEP_ALIVE_INTERVAL_MS,
 	MIN_PREKEY_COUNT,
 	NOISE_WA_HEADER,
 	PROCESSABLE_HISTORY_TYPES,
@@ -83,6 +84,11 @@ export const makeSocket = (config: SocketConfig) => {
 		qrTimeout,
 		makeSignalRepository
 	} = config
+
+	// Never let an unreasonably large keep-alive interval mask a dead connection.
+	// A stalled socket is detected after this interval + 5s without any server frame.
+	const effectiveKeepAliveMs = Math.max(5_000, Math.min(keepAliveIntervalMs || 20_000, MAX_KEEP_ALIVE_INTERVAL_MS))
+	const keepAliveQueryTimeoutMs = 10_000
 
 	const publicWAMBuffer = new BinaryInfo()
 
@@ -389,6 +395,7 @@ export const makeSocket = (config: SocketConfig) => {
 	let lastDateRecv: Date
 	let epoch = 1
 	let keepAliveReq: NodeJS.Timeout
+	let keepAliveInFlight = false
 	let qrTimer: NodeJS.Timeout
 	let closed = false
 
@@ -586,42 +593,47 @@ export const makeSocket = (config: SocketConfig) => {
 	}
 
 	const onMessageReceived = async (data: Buffer) => {
-		await noise.decodeFrame(data, frame => {
-			// reset ping timeout
-			lastDateRecv = new Date()
+		try {
+			await noise.decodeFrame(data, frame => {
+				// reset ping timeout
+				lastDateRecv = new Date()
 
-			let anyTriggered = false
+				let anyTriggered = false
 
-			anyTriggered = ws.emit('frame', frame)
-			// if it's a binary node
-			if (!(frame instanceof Uint8Array)) {
-				const msgId = frame.attrs.id
+				anyTriggered = ws.emit('frame', frame)
+				// if it's a binary node
+				if (!(frame instanceof Uint8Array)) {
+					const msgId = frame.attrs.id
 
-				if (logger.level === 'trace') {
-					logger.trace({ xml: binaryNodeToString(frame), msg: 'recv xml' })
+					if (logger.level === 'trace') {
+						logger.trace({ xml: binaryNodeToString(frame), msg: 'recv xml' })
+					}
+
+					/* Check if this is a response to a message we sent */
+					anyTriggered = ws.emit(`${DEF_TAG_PREFIX}${msgId}`, frame) || anyTriggered
+					/* Check if this is a response to a message we are expecting */
+					const l0 = frame.tag
+					const l1 = frame.attrs || {}
+					const l2 = Array.isArray(frame.content) ? frame.content[0]?.tag : ''
+
+					for (const key of Object.keys(l1)) {
+						anyTriggered = ws.emit(`${DEF_CALLBACK_PREFIX}${l0},${key}:${l1[key]},${l2}`, frame) || anyTriggered
+						anyTriggered = ws.emit(`${DEF_CALLBACK_PREFIX}${l0},${key}:${l1[key]}`, frame) || anyTriggered
+						anyTriggered = ws.emit(`${DEF_CALLBACK_PREFIX}${l0},${key}`, frame) || anyTriggered
+					}
+
+					anyTriggered = ws.emit(`${DEF_CALLBACK_PREFIX}${l0},,${l2}`, frame) || anyTriggered
+					anyTriggered = ws.emit(`${DEF_CALLBACK_PREFIX}${l0}`, frame) || anyTriggered
+
+					if (!anyTriggered && logger.level === 'debug') {
+						logger.debug({ unhandled: true, msgId, fromMe: false, frame }, 'communication recv')
+					}
 				}
-
-				/* Check if this is a response to a message we sent */
-				anyTriggered = ws.emit(`${DEF_TAG_PREFIX}${msgId}`, frame) || anyTriggered
-				/* Check if this is a response to a message we are expecting */
-				const l0 = frame.tag
-				const l1 = frame.attrs || {}
-				const l2 = Array.isArray(frame.content) ? frame.content[0]?.tag : ''
-
-				for (const key of Object.keys(l1)) {
-					anyTriggered = ws.emit(`${DEF_CALLBACK_PREFIX}${l0},${key}:${l1[key]},${l2}`, frame) || anyTriggered
-					anyTriggered = ws.emit(`${DEF_CALLBACK_PREFIX}${l0},${key}:${l1[key]}`, frame) || anyTriggered
-					anyTriggered = ws.emit(`${DEF_CALLBACK_PREFIX}${l0},${key}`, frame) || anyTriggered
-				}
-
-				anyTriggered = ws.emit(`${DEF_CALLBACK_PREFIX}${l0},,${l2}`, frame) || anyTriggered
-				anyTriggered = ws.emit(`${DEF_CALLBACK_PREFIX}${l0}`, frame) || anyTriggered
-
-				if (!anyTriggered && logger.level === 'debug') {
-					logger.debug({ unhandled: true, msgId, fromMe: false, frame }, 'communication recv')
-				}
-			}
-		})
+			})
+		} catch (error) {
+			// A malformed/undecryptable frame must not become an unhandled rejection that kills the process.
+			logger.error({ err: error }, 'failed to process incoming frame')
+		}
 	}
 
 	const end = async (error: Error | undefined) => {
@@ -656,13 +668,18 @@ export const makeSocket = (config: SocketConfig) => {
 			}
 		}
 
-		ev.emit('connection.update', {
-			connection: 'close',
-			lastDisconnect: {
-				error,
-				date: new Date()
-			}
-		})
+		try {
+			ev.emit('connection.update', {
+				connection: 'close',
+				lastDisconnect: {
+					error,
+					date: new Date()
+				}
+			})
+		} catch (err) {
+			logger.error({ err }, 'error in connection.update close handler')
+		}
+
 		ev.removeAllListeners('connection.update')
 		ev.destroy()
 	}
@@ -702,26 +719,40 @@ export const makeSocket = (config: SocketConfig) => {
 				check if it's been a suspicious amount of time since the server responded with our last seen
 				it could be that the network is down
 			*/
-			if (diff > keepAliveIntervalMs + 5000) {
+			if (diff > effectiveKeepAliveMs + 5000) {
 				void end(new Boom('Connection was lost', { statusCode: DisconnectReason.connectionLost }))
 			} else if (ws.isOpen) {
-				// if its all good, send a keep alive request
-				query({
-					tag: 'iq',
-					attrs: {
-						id: generateMessageTag(),
-						to: S_WHATSAPP_NET,
-						type: 'get',
-						xmlns: 'w:p'
+				// Never stack ping IQs when the previous one is still awaiting a response.
+				// The short per-query timeout keeps the interval from accumulating pending work.
+				if (keepAliveInFlight) {
+					logger.debug('keep alive skipped: previous ping still in flight')
+					return
+				}
+
+				keepAliveInFlight = true
+				query(
+					{
+						tag: 'iq',
+						attrs: {
+							id: generateMessageTag(),
+							to: S_WHATSAPP_NET,
+							type: 'get',
+							xmlns: 'w:p'
+						},
+						content: [{ tag: 'ping', attrs: {} }]
 					},
-					content: [{ tag: 'ping', attrs: {} }]
-				}).catch(err => {
-					logger.error({ trace: err.stack }, 'error in sending keep alive')
-				})
+					keepAliveQueryTimeoutMs
+				)
+					.catch(err => {
+						logger.error({ trace: err.stack }, 'error in sending keep alive')
+					})
+					.finally(() => {
+						keepAliveInFlight = false
+					})
 			} else {
 				logger.warn('keep alive called when WS not open')
 			}
-		}, keepAliveIntervalMs))
+		}, effectiveKeepAliveMs))
 	/** i have no idea why this exists. pls enlighten me */
 	const sendPassiveIq = (tag: 'passive' | 'active') =>
 		query({

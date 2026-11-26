@@ -242,7 +242,8 @@ export const fetchLatestBaileysVersion = async (options: RequestInit = {}) => {
 		const response = await fetch(URL, {
 			dispatcher: options.dispatcher,
 			method: 'GET',
-			headers: options.headers
+			headers: options.headers,
+			signal: options.signal ?? AbortSignal.timeout(10_000)
 		})
 		if (!response.ok) {
 			throw new Boom(`Failed to fetch latest Baileys version: ${response.statusText}`, { statusCode: response.status })
@@ -291,7 +292,8 @@ export const fetchLatestWaWebVersion = async (options: RequestInit = {}) => {
 		const response = await fetch('https://web.whatsapp.com/sw.js', {
 			...options,
 			method: 'GET',
-			headers
+			headers,
+			signal: options.signal ?? AbortSignal.timeout(10_000)
 		})
 
 		if (!response.ok) {

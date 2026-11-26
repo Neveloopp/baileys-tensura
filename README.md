@@ -10,6 +10,32 @@
 >
 > Please check out https://whiskey.so/migrate-latest for more information.
 
+# Tensura resource-focused fork
+
+This repository is a fork of Baileys `7.0.0-rc14` tuned for long-running bots that need predictable memory usage and fast failure instead of silent hangs. It keeps the public API and wire protocol unchanged.
+
+Changes in this fork:
+
+- Shorter default connection/query timeouts (`15s` connect, `25s` query, `20s` keep-alive, keep-alive capped at `30s`).
+- Keep-alive pings never overlap; a stale ping cannot pile up pending queries/listeners.
+- Media fetches have a response-header timeout and an idle-body watchdog, so a stalled CDN transfer aborts instead of blocking a handler forever.
+- Automatic history sync is off by default; Signal transactions retry 5 times with `500ms` backoff instead of 10 times with `3s` backoff.
+- In-memory caches have explicit key limits (Signal keys, retry/call caches, device caches, placeholder cache, session retry history).
+- Malformed incoming frames are logged instead of surfacing as unhandled promise rejections.
+- Version/profile-picture lookups during startup or invite generation are time-bounded and thumbnail failures no longer fail the message.
+
+Use it from Tensura with a GitHub dependency:
+
+```json
+{
+  "dependencies": {
+    "@whiskeysockets/baileys": "github:Neveloopp/baileys-tensura"
+  }
+}
+```
+
+When using this fork, remove `keepAliveIntervalMs: 45000` from your socket config or set it to `15000`-`20000`; the fork still caps it for safety. Avoid `syncFullHistory: true` on resource-constrained devices.
+
 # Important Note
 This is a temporary README.md, the new guide is in development and will this file will be replaced with .github/README.md (already a default on GitHub).
 

@@ -10,7 +10,15 @@ import { join } from 'path'
 import { Readable, Transform } from 'stream'
 import { URL } from 'url'
 import { proto } from '../../WAProto/index.js'
-import { DEFAULT_ORIGIN, MEDIA_HKDF_KEY_MAPPING, MEDIA_PATH_MAP, type MediaType } from '../Defaults'
+import {
+	DEFAULT_ORIGIN,
+	MEDIA_FETCH_TIMEOUT_MS,
+	MEDIA_HKDF_KEY_MAPPING,
+	MEDIA_IDLE_TIMEOUT_MS,
+	MEDIA_PATH_MAP,
+	UPLOAD_TIMEOUT,
+	type MediaType
+} from '../Defaults'
 import type {
 	BaileysEventMap,
 	DownloadableMessage,
@@ -362,18 +370,115 @@ export async function generateThumbnail(
 	}
 }
 
-export const getHttpStream = async (url: string | URL, options: RequestInit & { isStream?: true } = {}) => {
-	const response = await fetch(url.toString(), {
-		dispatcher: options.dispatcher,
-		method: 'GET',
-		headers: options.headers as HeadersInit
-	})
-	if (!response.ok) {
-		throw new Boom(`Failed to fetch stream from ${url}`, { statusCode: response.status, data: { url } })
+type HttpStreamOptions = RequestInit & {
+	isStream?: true
+	/** Maximum time to wait for response headers. */
+	timeoutMs?: number
+	/** Abort when no body bytes arrive for this long. */
+	idleTimeoutMs?: number
+}
+
+export const getHttpStream = async (url: string | URL, options: HttpStreamOptions = {}) => {
+	const {
+		isStream: _isStream,
+		timeoutMs = MEDIA_FETCH_TIMEOUT_MS,
+		idleTimeoutMs = MEDIA_IDLE_TIMEOUT_MS,
+		signal: externalSignal,
+		...requestOptions
+	} = options
+
+	const controller = new AbortController()
+	let requestTimer: NodeJS.Timeout | undefined
+
+	const onExternalAbort = () => {
+		controller.abort(externalSignal?.reason)
 	}
 
-	// @ts-ignore Node18+ Readable.fromWeb exists
-	return response.body instanceof Readable ? response.body : Readable.fromWeb(response.body as any)
+	if (externalSignal) {
+		if (externalSignal.aborted) {
+			onExternalAbort()
+		} else {
+			externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+		}
+	}
+
+	const clearRequestTimer = () => {
+		if (requestTimer) {
+			clearTimeout(requestTimer)
+			requestTimer = undefined
+		}
+	}
+
+	const resetRequestTimer = (ms: number) => {
+		clearRequestTimer()
+		requestTimer = setTimeout(() => {
+			controller.abort(
+				new Boom(`Media request timed out after ${ms}ms of inactivity`, {
+					statusCode: 408,
+					data: { url: url.toString() }
+				})
+			)
+		}, ms)
+	}
+
+	const cleanup = () => {
+		clearRequestTimer()
+		externalSignal?.removeEventListener('abort', onExternalAbort)
+	}
+
+	resetRequestTimer(timeoutMs)
+
+	try {
+		const response = await fetch(url.toString(), {
+			...requestOptions,
+			dispatcher: requestOptions.dispatcher,
+			method: 'GET',
+			headers: requestOptions.headers as HeadersInit,
+			signal: controller.signal
+		})
+		if (!response.ok) {
+			cleanup()
+			throw new Boom(`Failed to fetch stream from ${url}`, { statusCode: response.status, data: { url } })
+		}
+
+		if (!response.body) {
+			cleanup()
+			throw new Boom(`Empty response body from ${url}`, { statusCode: 502, data: { url } })
+		}
+
+		// The response headers arrived, now watchdog body progress instead of total transfer time.
+		resetRequestTimer(idleTimeoutMs)
+
+		// @ts-ignore Node18+ Readable.fromWeb exists
+		const body = response.body instanceof Readable ? response.body : Readable.fromWeb(response.body as any)
+		const output = new Transform({
+			transform(chunk, _encoding, callback) {
+				resetRequestTimer(idleTimeoutMs)
+				callback(null, chunk)
+			},
+			flush(callback) {
+				cleanup()
+				callback()
+			},
+			destroy(error, callback) {
+				cleanup()
+				callback(error)
+			}
+		})
+
+		body.on('error', error => output.destroy(error))
+		body.on('close', () => {
+			if (!body.readableEnded) {
+				output.destroy(new Boom(`Media stream from ${url} closed prematurely`, { statusCode: 502, data: { url } }))
+			}
+		})
+		body.pipe(output)
+
+		return output
+	} catch (error) {
+		cleanup()
+		throw error
+	}
 }
 
 type EncryptedStreamOptions = {
@@ -718,7 +823,8 @@ export const uploadWithNodeHttp = async (
 					'Content-Length': fileSize
 				},
 				agent,
-				timeout: timeoutMs
+				timeout: timeoutMs,
+				signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined
 			},
 			res => {
 				// Handle redirects (3xx)
@@ -827,7 +933,7 @@ export const getWAUploadToServer = (
 	{ customUploadHosts, fetchAgent, logger, options }: SocketConfig,
 	refreshMediaConn: (force: boolean) => Promise<MediaConnInfo>
 ): WAMediaUploadFunction => {
-	return async (filePath, { mediaType, fileEncSha256B64, timeoutMs }) => {
+	return async (filePath, { mediaType, fileEncSha256B64, timeoutMs = UPLOAD_TIMEOUT }) => {
 		// send a query JSON to obtain the url & auth token to upload our media
 		let uploadInfo = await refreshMediaConn(false)
 

@@ -62,25 +62,25 @@ export const DEFAULT_CONNECTION_CONFIG: SocketConfig = {
 	version: version as WAVersion,
 	browser: Browsers.macOS('Chrome'),
 	waWebSocketUrl: 'wss://web.whatsapp.com/ws/chat',
-	connectTimeoutMs: 20_000,
-	keepAliveIntervalMs: 30_000,
+	connectTimeoutMs: 15_000,
+	keepAliveIntervalMs: 20_000,
 	logger: logger.child({ class: 'baileys' }),
 	emitOwnEvents: true,
-	defaultQueryTimeoutMs: 60_000,
+	defaultQueryTimeoutMs: 25_000,
 	customUploadHosts: [],
 	retryRequestDelayMs: 250,
 	maxMsgRetryCount: 5,
 	fireInitQueries: true,
 	auth: undefined as unknown as AuthenticationState,
 	markOnlineOnConnect: true,
-	syncFullHistory: true,
+	syncFullHistory: false,
 	patchMessageBeforeSending: msg => msg,
 	shouldSyncHistoryMessage: ({ syncType }: proto.Message.IHistorySyncNotification) => {
 		return syncType !== proto.HistorySync.HistorySyncType.FULL
 	},
 	shouldIgnoreJid: () => false,
 	linkPreviewImageThumbnailWidth: 192,
-	transactionOpts: { maxCommitRetries: 10, delayBetweenTriesMs: 3000 },
+	transactionOpts: { maxCommitRetries: 5, delayBetweenTriesMs: 500 },
 	generateHighQualityLinkPreview: false,
 	enableAutoSessionRecreation: true,
 	enableRecentMessageCache: true,
@@ -142,6 +142,15 @@ export const MIN_PREKEY_COUNT = 5
 export const INITIAL_PREKEY_COUNT = 812
 
 export const UPLOAD_TIMEOUT = 30000 // 30 seconds
+
+/** Maximum time to wait for media response headers before aborting the request. */
+export const MEDIA_FETCH_TIMEOUT_MS = 120_000
+
+/** Abort a media download if no data arrives for this long. Prevents stalled downloads from hanging handlers forever. */
+export const MEDIA_IDLE_TIMEOUT_MS = 60_000
+
+/** Hard cap for the app-level keep-alive interval, even if the caller passes a larger value. */
+export const MAX_KEEP_ALIVE_INTERVAL_MS = 30_000
 
 export const TimeMs = {
 	Minute: 60 * 1000,

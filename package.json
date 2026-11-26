@@ -2,14 +2,15 @@
   "name": "baileys",
   "type": "module",
   "version": "7.0.0-rc14",
-  "description": "A WebSockets library for interacting with WhatsApp Web",
+  "description": "Resource-focused Baileys 7.0.0-rc14 fork: bounded timeouts/caches and hang-resistant media and keep-alive handling",
   "keywords": [
     "whatsapp",
     "automation"
   ],
-  "homepage": "https://github.com/WhiskeySockets/Baileys/",
+  "homepage": "https://github.com/Neveloopp/baileys-tensura",
   "repository": {
-    "url": "git@github.com:WhiskeySockets/Baileys.git"
+    "type": "git",
+    "url": "git+https://github.com/Neveloopp/baileys-tensura.git"
   },
   "license": "MIT",
   "author": "Rajeh Taher",
